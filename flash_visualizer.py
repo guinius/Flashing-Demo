@@ -13,9 +13,19 @@ Configuration:
 
   Transition period is the fade duration between ON↔OFF.
   Set to 0 for instant (hard) switching.
+
+GIF export requires Pillow:
+  pip install Pillow
 """
 
 import tkinter as tk
+from tkinter import filedialog, messagebox
+
+try:
+    from PIL import Image, ImageDraw, ImageFilter, ImageChops
+    _PIL_AVAILABLE = True
+except ImportError:
+    _PIL_AVAILABLE = False
 
 # ---------------------------------------------------------------------------
 # Configuration defaults (milliseconds) — edit these to change startup values
@@ -29,6 +39,10 @@ SLIDER_MAX_MS        = 450  # maximum for ON and OFF periods
 TRANSITION_MAX_MS    = 200  # maximum for transition period
 
 WAVEFORM_DURATION_S = 2.0   # seconds of pattern shown in the waveform view
+
+GIF_SIZE        = 200       # exported GIF canvas size in pixels
+GIF_FRAME_MS    = 20        # ms per frame (~50 fps; GIF floor is 20 ms)
+GIF_GLOW_RADIUS = 18        # Gaussian blur radius for glow halo
 # ---------------------------------------------------------------------------
 
 VALID_HZ_MIN = 1.0
@@ -50,14 +64,32 @@ LABEL_FG = "#aaaaaa"
 _OFF_RGB = (42,  0, 0)
 _ON_RGB  = (255, 34, 0)
 
-_FADE_STEP_MS = 16   # ~60 fps during transitions
+_FADE_STEP_MS = 16   # ~60 fps during live transitions
 
 
-def _lerp_color(t: float) -> str:
+def _lerp_color_tk(t: float) -> str:
     r = int(_OFF_RGB[0] + (_ON_RGB[0] - _OFF_RGB[0]) * t)
     g = int(_OFF_RGB[1] + (_ON_RGB[1] - _OFF_RGB[1]) * t)
-    b = int(_OFF_RGB[2] + (_ON_RGB[2] - _OFF_RGB[2]) * t)
-    return f"#{r:02x}{g:02x}{b:02x}"
+    return f"#{r:02x}{g:02x}00"
+
+
+def _lerp_color_rgb(t: float) -> tuple[int, int, int]:
+    r = int(_OFF_RGB[0] + (_ON_RGB[0] - _OFF_RGB[0]) * t)
+    g = int(_OFF_RGB[1] + (_ON_RGB[1] - _OFF_RGB[1]) * t)
+    return (r, g, 0)
+
+
+def _intensity_at(t_ms: float, on_ms: int, off_ms: int, tr_ms: int) -> float:
+    """Return light intensity [0–1] at time t_ms within one cycle."""
+    if tr_ms > 0 and t_ms < tr_ms:
+        return t_ms / tr_ms
+    t_ms -= tr_ms
+    if t_ms < on_ms:
+        return 1.0
+    t_ms -= on_ms
+    if tr_ms > 0 and t_ms < tr_ms:
+        return 1.0 - t_ms / tr_ms
+    return 0.0
 
 
 class FlashVisualizer:
@@ -71,14 +103,13 @@ class FlashVisualizer:
         self.off_ms        = tk.IntVar(value=DEFAULT_OFF_MS)
         self.transition_ms = tk.IntVar(value=DEFAULT_TRANSITION_MS)
 
-        # StringVars for the editable number boxes (kept in sync with IntVars)
         self._on_entry_var  = tk.StringVar(value=str(DEFAULT_ON_MS))
         self._off_entry_var = tk.StringVar(value=str(DEFAULT_OFF_MS))
         self._tr_entry_var  = tk.StringVar(value=str(DEFAULT_TRANSITION_MS))
 
-        self._flashing = False
-        self._after_id = None
-        self._ignore_trace = False   # prevents slider↔entry feedback loops
+        self._flashing     = False
+        self._after_id     = None
+        self._ignore_trace = False
 
         self.saved: list[dict] = []
 
@@ -114,9 +145,9 @@ class FlashVisualizer:
         slider_frame.pack(fill=tk.X, padx=20, pady=8)
 
         self._make_slider(slider_frame, "ON  period", self.on_ms,
-                          SLIDER_MIN_MS, SLIDER_MAX_MS,   ACCENT,  self._on_entry_var,  row=0)
+                          SLIDER_MIN_MS, SLIDER_MAX_MS,    ACCENT,  self._on_entry_var,  row=0)
         self._make_slider(slider_frame, "OFF period", self.off_ms,
-                          SLIDER_MIN_MS, SLIDER_MAX_MS,   GREY,    self._off_entry_var, row=1)
+                          SLIDER_MIN_MS, SLIDER_MAX_MS,    GREY,    self._off_entry_var, row=1)
         self._make_slider(slider_frame, "Transition", self.transition_ms,
                           0,             TRANSITION_MAX_MS, TRANS_C, self._tr_entry_var,  row=2)
 
@@ -139,6 +170,13 @@ class FlashVisualizer:
             relief=tk.FLAT, padx=8, pady=6, cursor="hand2",
         ).grid(row=0, column=1, padx=6)
 
+        tk.Button(
+            btn_frame, text="🎞  Export GIF", width=13,
+            command=self._export_gif,
+            bg="#4a2a6a", fg=WHITE, font=("Helvetica", 12),
+            relief=tk.FLAT, padx=8, pady=6, cursor="hand2",
+        ).grid(row=0, column=2, padx=6)
+
         # ── Waveform ───────────────────────────────────────────────────
         wf_outer = tk.Frame(self.root, bg=PANEL_BG)
         wf_outer.pack(fill=tk.X, padx=20, pady=(4, 8))
@@ -149,7 +187,7 @@ class FlashVisualizer:
         ).pack(anchor="w", padx=10, pady=(6, 2))
 
         self.wf_canvas = tk.Canvas(
-            wf_outer, width=540, height=60,
+            wf_outer, width=580, height=60,
             bg="#0a0a0a", highlightthickness=1, highlightbackground=GREY,
         )
         self.wf_canvas.pack(padx=10, pady=(0, 8))
@@ -200,7 +238,6 @@ class FlashVisualizer:
             font=("Helvetica", 10), bg=PANEL_BG, fg=LABEL_FG,
         ).grid(row=row, column=3, padx=(0, 14), pady=6, sticky="w")
 
-        # Commit entry value on Return or focus loss
         commit = lambda e, v=var, ev=entry_var, lo=from_, hi=to: \
             self._commit_entry(v, ev, lo, hi)
         entry.bind("<Return>",   commit)
@@ -211,24 +248,23 @@ class FlashVisualizer:
     # ------------------------------------------------------------------
 
     def _setup_traces(self) -> None:
-        """Keep entry boxes in sync when sliders move."""
-        self.on_ms.trace_add("write",         lambda *_: self._sync_entry(self.on_ms,         self._on_entry_var))
-        self.off_ms.trace_add("write",        lambda *_: self._sync_entry(self.off_ms,        self._off_entry_var))
-        self.transition_ms.trace_add("write", lambda *_: self._sync_entry(self.transition_ms, self._tr_entry_var))
+        self.on_ms.trace_add("write",
+            lambda *_: self._sync_entry(self.on_ms,         self._on_entry_var))
+        self.off_ms.trace_add("write",
+            lambda *_: self._sync_entry(self.off_ms,        self._off_entry_var))
+        self.transition_ms.trace_add("write",
+            lambda *_: self._sync_entry(self.transition_ms, self._tr_entry_var))
 
     def _sync_entry(self, int_var: tk.IntVar, str_var: tk.StringVar) -> None:
-        if self._ignore_trace:
-            return
-        str_var.set(str(int_var.get()))
+        if not self._ignore_trace:
+            str_var.set(str(int_var.get()))
 
     def _commit_entry(
-        self, int_var: tk.IntVar, str_var: tk.StringVar, lo: int, hi: int, _=None
+        self, int_var: tk.IntVar, str_var: tk.StringVar, lo: int, hi: int, _=None,
     ) -> None:
-        """Parse the entry, clamp to [lo, hi], push back to slider."""
         try:
             val = int(str_var.get())
         except ValueError:
-            # Restore the current slider value on bad input
             str_var.set(str(int_var.get()))
             return
         val = max(lo, min(hi, val))
@@ -239,28 +275,109 @@ class FlashVisualizer:
         self._refresh_rate_display()
 
     # ------------------------------------------------------------------
-    # Light drawing
+    # Light drawing (live canvas)
     # ------------------------------------------------------------------
 
     def _draw_light_intensity(self, t: float) -> None:
-        """Render the light at intensity t ∈ [0.0, 1.0]."""
         c = self.light_canvas
         c.delete("all")
         cx, cy, r = 90, 90, 65
 
         if t > 0.01:
             for radius, base_r in [(r + 30, 0x22), (r + 20, 0x44), (r + 10, 0x66)]:
-                rr = int(base_r * t)
+                rr  = int(base_r * t)
                 col = f"#{max(0x10, rr):02x}0000"
                 c.create_oval(cx - radius, cy - radius, cx + radius, cy + radius,
                               fill=col, outline="")
 
-        fill    = _lerp_color(t)
+        fill    = _lerp_color_tk(t)
         out_r   = int(0x44 + (0xff - 0x44) * t)
         out_g   = int(0x66 * t)
         outline = f"#{out_r:02x}{out_g:02x}00"
         c.create_oval(cx - r, cy - r, cx + r, cy + r,
                       fill=fill, outline=outline, width=2)
+
+    # ------------------------------------------------------------------
+    # GIF frame rendering (PIL)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _render_pil_frame(intensity: float, size: int = GIF_SIZE) -> "Image.Image":
+        base = Image.new("RGB", (size, size), (17, 17, 17))
+        cx = cy = size // 2
+        r  = int(size * 65 / 180)   # scale radius proportionally
+
+        if intensity > 0.01:
+            # Soft glow: draw a solid circle then blur it
+            glow = Image.new("RGB", (size, size), (0, 0, 0))
+            gd   = ImageDraw.Draw(glow)
+            gr, gg = int(220 * intensity), int(40 * intensity)
+            gd.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(gr, gg, 0))
+            blur_r = max(1, int(GIF_GLOW_RADIUS * intensity))
+            glow   = glow.filter(ImageFilter.GaussianBlur(radius=blur_r))
+            base   = ImageChops.add(base, glow)
+
+        draw  = ImageDraw.Draw(base)
+        fill  = _lerp_color_rgb(intensity)
+        out_r = int(0x44 + (0xff - 0x44) * intensity)
+        out_g = int(0x66 * intensity)
+        draw.ellipse(
+            [cx - r, cy - r, cx + r, cy + r],
+            fill=fill,
+            outline=(out_r, out_g, 0),
+            width=2,
+        )
+        return base
+
+    # ------------------------------------------------------------------
+    # GIF export
+    # ------------------------------------------------------------------
+
+    def _export_gif(self) -> None:
+        if not _PIL_AVAILABLE:
+            messagebox.showerror(
+                "Pillow not installed",
+                "GIF export requires Pillow.\n\nInstall it with:\n  pip install Pillow",
+            )
+            return
+
+        filepath = filedialog.asksaveasfilename(
+            defaultextension=".gif",
+            filetypes=[("Animated GIF", "*.gif")],
+            title="Export flashing pattern as GIF",
+        )
+        if not filepath:
+            return
+
+        on_ms  = self.on_ms.get()
+        off_ms = self.off_ms.get()
+        tr_ms  = self.transition_ms.get()
+        cycle  = on_ms + off_ms + tr_ms * 2
+
+        frames: list[Image.Image] = []
+        t = 0.0
+        while t < cycle:
+            intensity = _intensity_at(t, on_ms, off_ms, tr_ms)
+            frame     = self._render_pil_frame(intensity)
+            # Quantise to 256-colour palette with dithering for smoother gradients
+            frames.append(frame.quantize(colors=256, dither=1))
+            t += GIF_FRAME_MS
+
+        try:
+            frames[0].save(
+                filepath,
+                save_all=True,
+                append_images=frames[1:],
+                loop=0,
+                duration=GIF_FRAME_MS,
+                optimize=False,
+            )
+            messagebox.showinfo(
+                "GIF exported",
+                f"Saved {len(frames)}-frame GIF ({cycle} ms cycle)\nto:\n{filepath}",
+            )
+        except Exception as exc:
+            messagebox.showerror("Export failed", str(exc))
 
     # ------------------------------------------------------------------
     # Waveform (trapezoidal when transition > 0)
@@ -360,7 +477,6 @@ class FlashVisualizer:
             self._after_id = None
         self._draw_light_intensity(0.0)
 
-    # Flash cycle: fade-in → on → fade-out → off → repeat
     def _phase_fade_in(self) -> None:
         self._fade(0.0, 1.0, self.transition_ms.get(), self._phase_on)
 
