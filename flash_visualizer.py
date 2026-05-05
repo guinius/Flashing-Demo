@@ -2,12 +2,13 @@
 Red Light Flashing Pattern Visualizer
 
 Requirements:
-  - Flash rate must be between 2 and 4 Hz (flashes per second)
+  - Flash rate must be between 1 and 4 Hz (flashes per second)
   - ON period is consistent throughout
   - OFF period is consistent throughout
 
 Configuration:
-  Adjust the sliders. The flash rate is derived automatically:
+  Adjust the sliders or type a value directly into the number boxes.
+  The flash rate is derived automatically:
     rate (Hz) = 1000 / (on_ms + transition_ms * 2 + off_ms)
 
   Transition period is the fade duration between ON↔OFF.
@@ -30,7 +31,7 @@ TRANSITION_MAX_MS    = 200  # maximum for transition period
 WAVEFORM_DURATION_S = 2.0   # seconds of pattern shown in the waveform view
 # ---------------------------------------------------------------------------
 
-VALID_HZ_MIN = 2.0
+VALID_HZ_MIN = 1.0
 VALID_HZ_MAX = 4.0
 
 # Colours
@@ -70,12 +71,19 @@ class FlashVisualizer:
         self.off_ms        = tk.IntVar(value=DEFAULT_OFF_MS)
         self.transition_ms = tk.IntVar(value=DEFAULT_TRANSITION_MS)
 
+        # StringVars for the editable number boxes (kept in sync with IntVars)
+        self._on_entry_var  = tk.StringVar(value=str(DEFAULT_ON_MS))
+        self._off_entry_var = tk.StringVar(value=str(DEFAULT_OFF_MS))
+        self._tr_entry_var  = tk.StringVar(value=str(DEFAULT_TRANSITION_MS))
+
         self._flashing = False
         self._after_id = None
+        self._ignore_trace = False   # prevents slider↔entry feedback loops
 
         self.saved: list[dict] = []
 
         self._build_ui()
+        self._setup_traces()
         self._refresh_rate_display()
 
     # ------------------------------------------------------------------
@@ -90,8 +98,7 @@ class FlashVisualizer:
 
         # ── Light canvas ───────────────────────────────────────────────
         self.light_canvas = tk.Canvas(
-            self.root, width=180, height=180,
-            bg=BG, highlightthickness=0,
+            self.root, width=180, height=180, bg=BG, highlightthickness=0,
         )
         self.light_canvas.pack(pady=(4, 0))
         self._draw_light_intensity(0.0)
@@ -106,12 +113,12 @@ class FlashVisualizer:
         slider_frame = tk.Frame(self.root, bg=PANEL_BG)
         slider_frame.pack(fill=tk.X, padx=20, pady=8)
 
-        self._on_val_label         = self._make_slider(slider_frame, "ON  period",    self.on_ms,
-                                                        SLIDER_MIN_MS, SLIDER_MAX_MS,  ACCENT,  row=0)
-        self._off_val_label        = self._make_slider(slider_frame, "OFF period",    self.off_ms,
-                                                        SLIDER_MIN_MS, SLIDER_MAX_MS,  GREY,    row=1)
-        self._transition_val_label = self._make_slider(slider_frame, "Transition",    self.transition_ms,
-                                                        0,             TRANSITION_MAX_MS, TRANS_C, row=2)
+        self._make_slider(slider_frame, "ON  period", self.on_ms,
+                          SLIDER_MIN_MS, SLIDER_MAX_MS,   ACCENT,  self._on_entry_var,  row=0)
+        self._make_slider(slider_frame, "OFF period", self.off_ms,
+                          SLIDER_MIN_MS, SLIDER_MAX_MS,   GREY,    self._off_entry_var, row=1)
+        self._make_slider(slider_frame, "Transition", self.transition_ms,
+                          0,             TRANSITION_MAX_MS, TRANS_C, self._tr_entry_var,  row=2)
 
         # ── Buttons ────────────────────────────────────────────────────
         btn_frame = tk.Frame(self.root, bg=BG)
@@ -163,8 +170,9 @@ class FlashVisualizer:
 
     def _make_slider(
         self, parent: tk.Frame, label: str,
-        var: tk.IntVar, from_: int, to: int, color: str, row: int,
-    ) -> tk.Label:
+        var: tk.IntVar, from_: int, to: int,
+        color: str, entry_var: tk.StringVar, row: int,
+    ) -> None:
         tk.Label(
             parent, text=label, width=11, anchor="w",
             font=("Helvetica", 11), bg=PANEL_BG, fg=color,
@@ -174,15 +182,61 @@ class FlashVisualizer:
             parent, from_=from_, to=to, orient=tk.HORIZONTAL,
             variable=var, command=self._on_slider_change,
             bg=PANEL_BG, fg=WHITE, troughcolor="#333333",
-            highlightthickness=0, showvalue=False, length=320,
+            highlightthickness=0, showvalue=False, length=300,
         ).grid(row=row, column=1, padx=4, pady=6)
 
-        val_label = tk.Label(
-            parent, text="", width=7, anchor="w",
-            font=("Helvetica", 11, "bold"), bg=PANEL_BG, fg=WHITE,
+        entry = tk.Entry(
+            parent, textvariable=entry_var,
+            width=5, font=("Helvetica", 11, "bold"),
+            bg="#2a2a2a", fg=WHITE, insertbackground=WHITE,
+            relief=tk.FLAT, justify="right",
+            highlightthickness=1, highlightbackground=GREY,
+            highlightcolor=color,
         )
-        val_label.grid(row=row, column=2, padx=(4, 14), pady=6, sticky="w")
-        return val_label
+        entry.grid(row=row, column=2, padx=(4, 2), pady=6, ipady=3)
+
+        tk.Label(
+            parent, text="ms", width=3, anchor="w",
+            font=("Helvetica", 10), bg=PANEL_BG, fg=LABEL_FG,
+        ).grid(row=row, column=3, padx=(0, 14), pady=6, sticky="w")
+
+        # Commit entry value on Return or focus loss
+        commit = lambda e, v=var, ev=entry_var, lo=from_, hi=to: \
+            self._commit_entry(v, ev, lo, hi)
+        entry.bind("<Return>",   commit)
+        entry.bind("<FocusOut>", commit)
+
+    # ------------------------------------------------------------------
+    # Entry ↔ slider sync
+    # ------------------------------------------------------------------
+
+    def _setup_traces(self) -> None:
+        """Keep entry boxes in sync when sliders move."""
+        self.on_ms.trace_add("write",         lambda *_: self._sync_entry(self.on_ms,         self._on_entry_var))
+        self.off_ms.trace_add("write",        lambda *_: self._sync_entry(self.off_ms,        self._off_entry_var))
+        self.transition_ms.trace_add("write", lambda *_: self._sync_entry(self.transition_ms, self._tr_entry_var))
+
+    def _sync_entry(self, int_var: tk.IntVar, str_var: tk.StringVar) -> None:
+        if self._ignore_trace:
+            return
+        str_var.set(str(int_var.get()))
+
+    def _commit_entry(
+        self, int_var: tk.IntVar, str_var: tk.StringVar, lo: int, hi: int, _=None
+    ) -> None:
+        """Parse the entry, clamp to [lo, hi], push back to slider."""
+        try:
+            val = int(str_var.get())
+        except ValueError:
+            # Restore the current slider value on bad input
+            str_var.set(str(int_var.get()))
+            return
+        val = max(lo, min(hi, val))
+        self._ignore_trace = True
+        int_var.set(val)
+        str_var.set(str(val))
+        self._ignore_trace = False
+        self._refresh_rate_display()
 
     # ------------------------------------------------------------------
     # Light drawing
@@ -195,18 +249,11 @@ class FlashVisualizer:
         cx, cy, r = 90, 90, 65
 
         if t > 0.01:
-            # Glow halos, opacity proportional to intensity
-            glow_levels = [
-                (r + 30, int(0x22 * t), int(0x00 * t)),
-                (r + 20, int(0x44 * t), int(0x00 * t)),
-                (r + 10, int(0x66 * t), int(0x00 * t)),
-            ]
-            for radius, rr, gg in glow_levels:
-                col = f"#{max(0x10, rr):02x}{gg:02x}00"
-                c.create_oval(
-                    cx - radius, cy - radius, cx + radius, cy + radius,
-                    fill=col, outline="",
-                )
+            for radius, base_r in [(r + 30, 0x22), (r + 20, 0x44), (r + 10, 0x66)]:
+                rr = int(base_r * t)
+                col = f"#{max(0x10, rr):02x}0000"
+                c.create_oval(cx - radius, cy - radius, cx + radius, cy + radius,
+                              fill=col, outline="")
 
         fill    = _lerp_color(t)
         out_r   = int(0x44 + (0xff - 0x44) * t)
@@ -225,11 +272,10 @@ class FlashVisualizer:
         W = int(c["width"])
         H = int(c["height"])
 
-        on_ms   = self.on_ms.get()
-        off_ms  = self.off_ms.get()
-        tr_ms   = self.transition_ms.get()
-        cycle   = on_ms + off_ms + tr_ms * 2
-        total   = WAVEFORM_DURATION_S * 1000
+        on_ms  = self.on_ms.get()
+        off_ms = self.off_ms.get()
+        tr_ms  = self.transition_ms.get()
+        total  = WAVEFORM_DURATION_S * 1000
 
         high_y = 8
         low_y  = H - 14
@@ -237,49 +283,30 @@ class FlashVisualizer:
         def px(t_ms: float) -> int:
             return int(t_ms / total * W)
 
-        # Baseline
         c.create_line(0, low_y, W, low_y, fill="#333333", width=1)
 
         t = 0.0
         while t < total:
-            # Each cycle: fade-in → on → fade-out → off
-            phases = [
-                (tr_ms,  "rise"),
-                (on_ms,  "on"),
-                (tr_ms,  "fall"),
-                (off_ms, "off"),
-            ]
-            for dur, kind in phases:
+            for dur, kind in [(tr_ms, "rise"), (on_ms, "on"), (tr_ms, "fall"), (off_ms, "off")]:
                 if t >= total:
                     break
                 t_end = min(t + dur, total)
                 x0, x1 = px(t), px(t_end)
 
                 if kind == "on":
-                    c.create_rectangle(x0, high_y + 1, x1, low_y - 1,
-                                       fill="#2a0000", outline="")
+                    c.create_rectangle(x0, high_y + 1, x1, low_y - 1, fill="#2a0000", outline="")
                     c.create_line(x0, high_y, x1, high_y, fill=ACCENT, width=2)
-
                 elif kind == "off":
                     c.create_line(x0, low_y, x1, low_y, fill=GREY, width=2)
-
                 elif kind == "rise":
-                    # Diagonal going up; fill the trapezoid area
-                    frac = (t_end - t) / dur if dur > 0 else 1
-                    y_end = high_y if t_end - t >= dur else int(high_y + (low_y - high_y) * (1 - frac))
-                    c.create_polygon(x0, low_y, x1, y_end, x1, low_y,
-                                     fill="#1a0000", outline="")
+                    c.create_polygon(x0, low_y, x1, high_y, x1, low_y, fill="#1a0000", outline="")
                     c.create_line(x0, low_y, x1, high_y, fill=TRANS_C, width=2)
-
                 elif kind == "fall":
-                    frac = (t_end - t) / dur if dur > 0 else 1
-                    c.create_polygon(x0, high_y, x1, low_y, x0, low_y,
-                                     fill="#1a0000", outline="")
+                    c.create_polygon(x0, high_y, x1, low_y, x0, low_y, fill="#1a0000", outline="")
                     c.create_line(x0, high_y, x1, low_y, fill=TRANS_C, width=2)
 
                 t = t_end
 
-        # Time axis labels
         for sec in range(int(WAVEFORM_DURATION_S) + 1):
             x = int(sec / WAVEFORM_DURATION_S * W)
             c.create_line(x, low_y, x, low_y + 4, fill=LABEL_FG, width=1)
@@ -294,14 +321,6 @@ class FlashVisualizer:
         return self.on_ms.get() + self.off_ms.get() + self.transition_ms.get() * 2
 
     def _refresh_rate_display(self) -> None:
-        on  = self.on_ms.get()
-        off = self.off_ms.get()
-        tr  = self.transition_ms.get()
-
-        self._on_val_label.config(text=f"{on} ms")
-        self._off_val_label.config(text=f"{off} ms")
-        self._transition_val_label.config(text=f"{tr} ms" if tr > 0 else "off")
-
         rate = 1000.0 / self._cycle_ms()
 
         if VALID_HZ_MIN <= rate <= VALID_HZ_MAX:
@@ -370,8 +389,8 @@ class FlashVisualizer:
                 self._draw_light_intensity(end)
                 done_cb()
             return
-        steps     = max(1, duration_ms // _FADE_STEP_MS)
-        step_ms   = duration_ms / steps
+        steps   = max(1, duration_ms // _FADE_STEP_MS)
+        step_ms = duration_ms / steps
         self._fade_step(start, end, 0, steps, step_ms, done_cb)
 
     def _fade_step(
@@ -380,8 +399,7 @@ class FlashVisualizer:
     ) -> None:
         if not self._flashing:
             return
-        t = start + (end - start) * step / total
-        self._draw_light_intensity(t)
+        self._draw_light_intensity(start + (end - start) * step / total)
         if step >= total:
             done_cb()
         else:
@@ -402,16 +420,21 @@ class FlashVisualizer:
         off = self.off_ms.get()
         tr  = self.transition_ms.get()
         self.saved.append({
-            "n":   len(self.saved) + 1,
-            "on":  on, "off": off, "tr": tr,
+            "n": len(self.saved) + 1,
+            "on": on, "off": off, "tr": tr,
             "rate": 1000.0 / (on + off + tr * 2),
         })
         self._refresh_saved_display()
 
     def _load_pattern(self, pattern: dict) -> None:
+        self._ignore_trace = True
         self.on_ms.set(pattern["on"])
         self.off_ms.set(pattern["off"])
         self.transition_ms.set(pattern["tr"])
+        self._on_entry_var.set(str(pattern["on"]))
+        self._off_entry_var.set(str(pattern["off"]))
+        self._tr_entry_var.set(str(pattern["tr"]))
+        self._ignore_trace = False
         self._refresh_rate_display()
 
     def _delete_pattern(self, index: int) -> None:
@@ -436,7 +459,7 @@ class FlashVisualizer:
             valid  = VALID_HZ_MIN <= p["rate"] <= VALID_HZ_MAX
             color  = GREEN_OK if valid else RED_ERR
             marker = "✓" if valid else "✗"
-            tr_str = f"  Transition {p['tr']} ms" if p["tr"] > 0 else ""
+            tr_str = f"  Tr {p['tr']} ms" if p["tr"] > 0 else ""
 
             row = tk.Frame(self.saved_list_frame, bg="#252525")
             row.pack(fill=tk.X, pady=2)
